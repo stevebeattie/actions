@@ -116,6 +116,61 @@ func getPages(rootDir string) ([]page, error) {
 	return pages, nil
 }
 
+// confluenceErrorDetail attempts to extract the detailed error body from a
+// Confluence API error, while explicitly scrubbing any credential material
+// that might appear in auth-failure responses.
+func confluenceErrorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+
+	type responseError interface {
+		Response() *http.Response
+	}
+
+	if re, ok := err.(responseError); ok {
+		resp := re.Response()
+		if resp != nil {
+			defer resp.Body.Close()
+			body, readErr := io.ReadAll(resp.Body)
+			if readErr != nil || len(body) == 0 {
+				return err.Error()
+			}
+
+			// Auth failures (401/403) may echo back header content or
+			// session tokens in the response body. For these we only
+			// return the status code and a safe fixed message, never
+			// the body.
+			if resp.StatusCode == http.StatusUnauthorized ||
+				resp.StatusCode == http.StatusForbidden {
+				return fmt.Sprintf("confluence auth error %d: check credentials (response body withheld)",
+					resp.StatusCode)
+			}
+
+			// For other errors, try to parse Confluence's structured error format.
+			var cfErr struct {
+				StatusCode int    `json:"statusCode"`
+				Message    string `json:"message"`
+				Data       struct {
+					Authorized bool  `json:"authorized"`
+					Valid      bool  `json:"valid"`
+					Errors     []any `json:"errors"`
+				} `json:"data"`
+			}
+			if jsonErr := json.Unmarshal(body, &cfErr); jsonErr == nil {
+				return fmt.Sprintf("confluence error %d: %s (valid=%v, errors=%v",
+					cfErr.StatusCode, cfErr.Message, cfErr.Data.Valid, cfErr.Data.Errors)
+			}
+
+			// Fall back to the raw body, but only for non-auth failures
+			// (already handled above).
+			return fmt.Sprintf("%s — body: %s", err.Error(), string(body))
+		}
+	}
+
+	return err.Error()
+}
+
 func syncPage(api *confluence.API, p page) ([]string, error) {
 	log.Printf("Syncing %s", p.filePath)
 
@@ -145,7 +200,7 @@ func syncPage(api *confluence.API, p page) ([]string, error) {
 			Title:    t,
 		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("GetContent(%s): %s", p.filePath, confluenceErrorDetail(err))
 		}
 		if len(resp.Results) == 0 {
 			break
@@ -182,7 +237,11 @@ func syncPage(api *confluence.API, p page) ([]string, error) {
 	}
 
 	if writeErr != nil {
-		return nil, writeErr
+		op := "CreateContent"
+		if existing != nil {
+			op = "UpdateContent"
+		}
+		return nil, fmt.Errorf("%s(%q): %s", op, content.Title, confluenceErrorDetail(writeErr))
 	}
 
 	log.Printf("Wrote page \"%s\" (parent:%s id:%s version:%d url:%s)",
@@ -198,7 +257,7 @@ func syncPage(api *confluence.API, p page) ([]string, error) {
 		log.Printf("Got error applying label, retrying in 10 seconds: %s", err)
 		time.Sleep(time.Second * 10)
 		if _, err := api.AddLabels(written.ID, &labels); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("AddLabels(%s): %s", written.ID, confluenceErrorDetail(err))
 		}
 	}
 
